@@ -163,14 +163,13 @@ class DataProcessor:
     def daily_snow_difference(self, df):
         daily_df = df[(df['elementId'] == 'surface_snow_thickness') &
                       (df['referenceTime'].astype(str).str.endswith(self.t1 + '+00:00'))]
+        if daily_df.shape[0] != 2:
+            return None
         if daily_df['value'].iloc[1] == -1 and daily_df['value'].iloc[0] == -1:
             return None
-        elif daily_df.shape[0] == 2:
-            # to avoid -1 values when snow free day before
-            snow_change = daily_df['value'].iloc[1] - max(0,daily_df['value'].iloc[0])
-            return round(snow_change, 1)
-        else:
-            return None
+        # to avoid -1 values when snow free day before
+        snow_change = daily_df['value'].iloc[1] - max(0, daily_df['value'].iloc[0])
+        return round(snow_change, 1)
 
     def today_summary(self):
         today_df = self.load_data()
@@ -260,12 +259,11 @@ class DataProcessor:
 
     def last_time_snow(self, coverage_file, is_snow):
         coverage_data = pd.read_csv(coverage_file, delimiter=',', header=0)
+        
         if is_snow:
-            trimmed_coverage_data = coverage_data[
-                (coverage_data['elementId'] == 'snow_coverage_type') & (coverage_data['value'] > 0)]
+            trimmed_coverage_data = coverage_data[(coverage_data['value'] > 0)]
         else:
-            trimmed_coverage_data = coverage_data[
-                (coverage_data['elementId'] == 'snow_coverage_type') & (coverage_data['value'] <= 0)]
+            trimmed_coverage_data = coverage_data[(coverage_data['value'] <= 0)]
         trimmed_coverage_data = trimmed_coverage_data.sort_values(by=['referenceTime'], ascending=False)
 
         last_sf = trimmed_coverage_data['referenceTime'].iloc[0]
@@ -526,14 +524,15 @@ class TweetComposer:
 
         if self.summary['Snow thickness now'] > -1:
             # Sometimes New Snow is not accurate and can be higher than actual snowfall. In this case, better to focus on the change in snow thickness and current snow thickness than the new snow value.
-            if self.summary['New snow'] > 0 and (self.summary['Snow change'] - self.summary['New snow'] < 2):
+            snow_change = self.summary['Snow change']
+            if self.summary['New snow'] > 0 and (snow_change is None or snow_change - self.summary['New snow'] < 2):
                 tweet = (u'\U0001F328 Following ~' + str(int(self.summary['New snow'])) + ' cm of fresh snowfall in the last ~24hrs, the snow in #' + self.city + ' ')
             else:
-                if self.summary['Snow change'] < 0:
-                    tweet = u'\U0001F4C9 The snow in #' + self.city + ' decreased by ~' + str(abs(self.summary['Snow change'])) + ' cm over the last 24hrs and '
-                elif self.summary['Snow change'] > 0:
-                    tweet = u'\U0001F4C8 The snow in #' + self.city + ' increased by ~' + str(abs(self.summary['Snow change'])) + ' cm over the last 24hrs and '
-                elif self.summary['Snow change'] == 0:
+                if snow_change is not None and snow_change < 0:
+                    tweet = u'\U0001F4C9 The snow in #' + self.city + ' decreased by ~' + str(abs(snow_change)) + ' cm over the last 24hrs and '
+                elif snow_change is not None and snow_change > 0:
+                    tweet = u'\U0001F4C8 The snow in #' + self.city + ' increased by ~' + str(abs(snow_change)) + ' cm over the last 24hrs and '
+                elif snow_change == 0:
                     tweet = u'\u2696\uFE0F The snow level in #' + self.city + ' has remained unchanged over the last 24hrs and '
                 else:
                     tweet = f"The snow in #{self.city} "
@@ -562,13 +561,14 @@ class TweetComposer:
     def snow_free_days(self, days_ago):
         date_ago = self.today - timedelta(days=days_ago)
         self.timer.printer(f"Last snow-free {days_ago} days ago")
-        if days_ago >= 14:
+        if days_ago >= 28:
             return f" The last time the ground was free of snow in {self.city} was {days_ago} days ago on {date_ago.strftime('%B %d').replace(' 0', ' ')}{suffix(date_ago.day)}."
 
     def last_snowfall(self, max_daily_data):
         max_daily_data = max_daily_data.sort_values(by=['referenceTime'], ascending=False)  # order by date desc
         # only show if snow decreases as it is likely any +ve snow_change is from fresh snow after midnight.
-        if self.summary['New snow'] == 0 and self.summary['Snow thickness now'] > 0 >= self.summary['Snow change']:
+        snow_change = self.summary['Snow change']
+        if snow_change is not None and self.summary['New snow'] == 0 and self.summary['Snow thickness now'] > 0 >= snow_change:
             for index, row in max_daily_data.iterrows():
                 dt = datetime.strptime(row['referenceTime'], '%Y-%m-%d %H:%M:%S%z').date()
                 dt += timedelta(days=-1)  # 24 hours period before
@@ -934,7 +934,7 @@ def main(today):
         bsky = Skeet(today, city)
 
         if today.day == 1 and summaries:
-            composer.send_summary_tweets(summaries)
+            #composer.send_summary_tweets(summaries)
             bsky.send_skeet(summaries, None)
     else:
         if summaries:
@@ -1002,8 +1002,8 @@ def main(today):
 if __name__ == "__main__":
     debug = True      # to publish posts or not
     if debug is True:
-        start_date = date(2026, 4,24)
-        end_date = date(2026, 4, 24)
+        start_date = date(2026, 12, 9)
+        end_date = date(2026, 12, 9)
         delta = timedelta(days=1)
 
         while start_date <= end_date:
