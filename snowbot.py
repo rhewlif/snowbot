@@ -55,12 +55,17 @@ class WeatherDataDownloader:
         self.datasets = self.get_dataset_options()
 
     def initiate_downloads(self):
-        processes = [Process(target=self.fetch_data, args=(key, self.datasets[key]['elements'], self.datasets[key]['d1'], self.datasets[key]['d2'], self.datasets[key]['filename'])) for key in self.datasets]
+        datasets = self.datasets
+        if self.today.day != 1:
+            datasets = {key: options for key, options in datasets.items() if key != 'max_historic'}
+        processes = [Process(target=self.fetch_data, args=(key, datasets[key]['elements'], datasets[key]['d1'], datasets[key]['d2'], datasets[key]['filename'])) for key in datasets]
         for process in processes:
             process.start()
-        # wait for all processes to complete
         for process in processes:
             process.join()
+        failed = [process.exitcode for process in processes if process.exitcode != 0]
+        if failed:
+            raise RuntimeError('One or more Frost data downloads failed; existing CSV files were not used.')
 
     def fetch_data(self, key, elements, d1, d2, filename):
         self.timer.printer(f"Downloading {filename}")
@@ -69,7 +74,7 @@ class WeatherDataDownloader:
             'elements': elements,
             'referencetime': d1+'/'+d2
         }
-        response = requests.get(self.endpoint, parameters, auth=(self.client_id, ''))
+        response = requests.get(self.endpoint, parameters, auth=(self.client_id or '', ''))
         rjson = response.json()
         if response.status_code == 200:
             self.save_to_csv(key, rjson, filename)
@@ -78,6 +83,7 @@ class WeatherDataDownloader:
             log_tweet('Message: %s' % rjson['error']['message'])
             log_tweet('Reason: %s' % rjson['error']['reason'])
             self.timer.printer('Download of data for ' + elements + ' failed - check log.')
+            raise RuntimeError(f'Download of {filename} failed with status code {response.status_code}')
 
     def get_dataset_options(self):
         t1plus1 = datetime.strptime(self.t1, '%H:%M:%S') + timedelta(hours=1)
@@ -90,7 +96,7 @@ class WeatherDataDownloader:
 
         stats = {
             'coverage': {
-                'elements': 'snow_coverage_type,surface_snow_thickness',
+                'elements': 'snow_coverage_type',
                 'd1': last_season.strftime("%Y-%m-%d") + 'T00:00:00',
                 'd2': yesterday.strftime("%Y-%m-%d") + 'T23:00:00',
                 'filename': 'snowCoverage.csv'},
@@ -142,8 +148,13 @@ class WeatherDataDownloader:
             df = df[['referenceTime', 'elementId', 'value']]
             # Convert the time value to something Python understands
             df['referenceTime'] = pd.to_datetime(df['referenceTime'])
-        # Save the result
-        df.to_csv(filename, index=False)
+        temporary_filename = filename + '.tmp'
+        try:
+            df.to_csv(temporary_filename, index=False)
+            os.replace(temporary_filename, filename)
+        finally:
+            if os.path.exists(temporary_filename):
+                os.remove(temporary_filename)
         self.timer.printer(f'Written {filename}')
 
 class DataProcessor:
@@ -224,41 +235,9 @@ class DataProcessor:
             print(f"{key}: {value}")
         return summary
 
-    def last_time_snow_alt(self, coverage):
-        if coverage is None:
-            # check as snow coverage values not always written when there is snow thickness data
-            coverage_data = self.load_data()
-            coverage_data = coverage_data[(coverage_data['elementId'] == 'surface_snow_thickness')]
-            coverage_data = coverage_data.sort_values(by=['referenceTime'], ascending=False)
-            last_snow = coverage_data['referenceTime'].iloc[0]
-            last_snow_date = datetime.strptime(last_snow[0:10], '%Y-%m-%d').date()
-            last_snowfree_date_alt = last_snow_date + timedelta(days=1)
-            snowfree_days_ago_alt = (self.today - last_snowfree_date_alt).days
-
-            if snowfree_days_ago_alt > 1:
-                days_ago_alt = 1
-                last_snowfree_date_alt = self.yesterday
-            else:
-                i = self.today.strftime("%Y-%m-%d")
-                days_ago_alt = None
-                for ind in coverage_data.index:
-                    if (coverage_data['referenceTime'][ind] == i or coverage_data['referenceTime'][ind] ==
-                            ((datetime.strptime(i, '%Y-%m-%d').date() - timedelta(days=1)).strftime("%Y-%m-%d"))):
-                        i = coverage_data['referenceTime'][ind]
-                    else:
-                        last_snowfree_date_alt = (
-                                datetime.strptime(coverage_data['referenceTime'][ind], '%Y-%m-%d').date() +
-                                timedelta(days=1))
-                        days_ago_alt = (self.today - last_snowfree_date_alt).days
-                        break
-            return_days_ago = days_ago_alt
-            return_date = last_snowfree_date_alt
-
-            self.timer.printer(f"Last recorded snow thickness was {return_days_ago} days ago on {return_date.strftime('%B %d').replace(' 0', ' ')}{suffix(return_date.day)}")
-            return return_days_ago
-
     def last_time_snow(self, coverage_file, is_snow):
         coverage_data = pd.read_csv(coverage_file, delimiter=',', header=0)
+        coverage_data = coverage_data[(coverage_data['elementId'] == 'snow_coverage_type')]
         
         if is_snow:
             trimmed_coverage_data = coverage_data[(coverage_data['value'] > 0)]
@@ -277,7 +256,8 @@ class DataProcessor:
     def max_monthly_snow(self):
         max_monthly_df = self.load_data()
         max_tm = max_monthly_df['value'].max()
-        max_tm_date = max_monthly_df.loc[max_monthly_df.value.idxmax(), 'referenceTime']
+        max_tm_index = int(max_monthly_df['value'].to_numpy().argmax())
+        max_tm_date = max_monthly_df['referenceTime'].iloc[max_tm_index]
         return [max_tm, max_tm_date]
 
     def thickness_last_year(self):
@@ -462,10 +442,15 @@ class TweetComposer:
 
     def snow_arrived_back(self, days_ago):
         # Set to 3 week delay so as not to repeat the message too often e.g. in early season
-        if days_ago > 21 and (self.summary['Snow coverage'] >= 1 or  self.summary['Snow thickness now'] or  self.summary['Snow last thickness'] > 0):
+        if days_ago > 21 and (
+                self.summary['Snow coverage'] >= 1 or
+                self.summary['Snow thickness now'] > 0 or
+                (self.summary['Last snow thickness'] is not None and
+                 self.summary['Last snow thickness'] > 0)):
             last_snowfree_date = self.today - timedelta(days=days_ago)
             self.timer.printer(f"Snow arrived back?...Yes!")
             return u'\U0001F328\U0001F389 Snow has arrived back in #' + self.city + '! The last time any snow was recorded was ' + str(days_ago) + ' days ago on ' + last_snowfree_date.strftime('%B %d').replace(' 0', ' ') + suffix(last_snowfree_date.day)+'.\n\n'
+        return None
 
     def summarize_today(self):
         if str(self.summary['Last coverage time']) < self.today.strftime("%Y-%m-%d") and str(self.summary['Last snow thickness time']) < self.today.strftime("%Y-%m-%d"):
@@ -600,8 +585,11 @@ class TweetComposer:
         if self.summary['Snow thickness now'] >= 10 and self.summary['Snow thickness now'] > max_this_month[0]:
             self.timer.printer(f'Max this month: {max_this_month[0]}')
             this_month = f'{self.today.month:02}'  # zero padded
-            # filter only current month data
-            monthly_trim = max_monthly_historic_df[(max_monthly_historic_df['referenceTime'].str[5:10] == (this_month + '-01'))]
+            # Compare with the same month in prior years; the current month's maximum is tracked separately.
+            monthly_trim = max_monthly_historic_df[
+                (max_monthly_historic_df['referenceTime'].str[5:10] == (this_month + '-01')) &
+                (max_monthly_historic_df['referenceTime'].str[0:4].astype(int) < self.today.year)
+            ]
             monthly_trim = monthly_trim.sort_values(by=['referenceTime'], ascending=False)  # order by date desc
 
             for index, row in monthly_trim.iterrows():
@@ -700,7 +688,7 @@ class TweetComposer:
         smaller = lambda a, b: a if a < b else b
         limit = {smaller(self.skeetLim, self.tweetLim)}.pop()
         tweet_texts = list(filter(lambda x: x is not None, tweet_texts)) # drop None
-        new_join = None
+        new_join = []
 
         # construct tweet until tweet limit reached
         for i in range(len(tweet_texts)):
@@ -835,7 +823,7 @@ class Skeet:
                 "createdAt": now,
             }
 
-            if root:
+            if root is not None and parent is not None:
                 post["reply"] = {
                     "root": {
                         "uri": root["uri"],
@@ -911,15 +899,13 @@ def main(today):
 
     # Count when there was last snow
     processor_lsf = DataProcessor(downloader.get_dataset_options()['coverage']['filename'], today, t1, timer)
-    if today_summary['Snow coverage'] is None:
-        snow_days_ago = processor_lsf.last_time_snow_alt(today_summary['Snow coverage'])
-    else:
-        snow_days_ago = processor.last_time_snow(downloader.get_dataset_options()['coverage']['filename'], True)
+    snow_days_ago = processor_lsf.last_time_snow(
+        downloader.get_dataset_options()['coverage']['filename'], True)
 
 
     # Initiate Twitter client
     twit_client = tweepy.Client(os.getenv("BEARER_TOKEN"), os.getenv("API_KEY"), os.getenv("API_SECRET"),
-                                os.getenv("ACCESS_KEY"), os.getenv("ACCESS_SECRET"), return_type=dict)
+                                os.getenv("ACCESS_KEY"), os.getenv("ACCESS_SECRET"))
     auth = tweepy.OAuth1UserHandler(os.getenv("API_KEY"), os.getenv("API_SECRET"), os.getenv("ACCESS_KEY"),
                                     os.getenv("ACCESS_SECRET"))
     api = tweepy.API(auth)
@@ -930,9 +916,9 @@ def main(today):
     timer.printer(f'Snow free: {snow_free}')
 
     # do monthly tweet first
-    if debug is False:
-        bsky = Skeet(today, city)
+    bsky = Skeet(today, city)
 
+    if debug is False:
         if today.day == 1 and summaries:
             #composer.send_summary_tweets(summaries)
             bsky.send_skeet(summaries, None)
@@ -959,7 +945,8 @@ def main(today):
 
     # The last time it was snow-free was... (usually relevant at end of season)
     if snow_free:
-        snow_free_days_ago = processor.last_time_snow(downloader.get_dataset_options()['coverage']['filename'], False)
+        snow_free_days_ago = processor_lsf.last_time_snow(
+            downloader.get_dataset_options()['coverage']['filename'], False)
         snow_free_text = composer.snow_free_days(snow_free_days_ago)
     else:
         snow_free_text = None
@@ -992,7 +979,7 @@ def main(today):
     if debug is False:
         if tweet is not None:
             graph = composer.is_graph_needed()
-            composer.send_tweet(tweet, graph)
+            #composer.send_tweet(tweet, graph)
             bsky.send_skeet([tweet], graph)
     else:
         timer.printer('Debug mode on - tweets not posted.')
@@ -1002,8 +989,8 @@ def main(today):
 if __name__ == "__main__":
     debug = True      # to publish posts or not
     if debug is True:
-        start_date = date(2026, 12, 9)
-        end_date = date(2026, 12, 9)
+        start_date = date(2026, 12, 25)
+        end_date = date(2026, 12, 25)
         delta = timedelta(days=1)
 
         while start_date <= end_date:
